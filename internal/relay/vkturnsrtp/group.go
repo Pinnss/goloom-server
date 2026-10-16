@@ -2,10 +2,13 @@ package vkturnsrtp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -254,6 +257,19 @@ func (g *connGroup) retire() {
 	}
 }
 
+// wgHopHint names the one cause of ECONNREFUSED on the shared socket that is
+// worth spelling out: the kernel WireGuard interface this inbound forwards
+// into is not up, so the loopback hop has no listener. Everything upstream —
+// TURN allocations, DTLS-SRTP, group assembly — keeps succeeding, so without
+// the hint the line reads as a transient socket error while the real fault is
+// one `systemctl status wg-quick@wgN` away. Cost a live outage on 2026-10-16.
+func wgHopHint(err error) error {
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
+	}
+	return fmt.Errorf("%w — the WireGuard interface for this inbound is probably DOWN (check `wg show` and `systemctl status wg-quick@<iface>`)", err)
+}
+
 // leave removes conn from the group and tears the group down once empty.
 func (r *groupRegistry) leave(g *connGroup, conn net.Conn) {
 	g.mu.Lock()
@@ -291,7 +307,11 @@ func (g *connGroup) writeUplink(b []byte) error {
 		return err
 	}
 	_, err := g.wgConn.Write(b)
-	return err
+	// Hinted here rather than at the call site: a connected UDP socket latches
+	// the ICMP port-unreachable into sk_err, and whichever operation touches
+	// the socket next consumes it — the write path at least as often as the
+	// pump's read, and the write path is the one that repeats per session.
+	return wgHopHint(err)
 }
 
 // pickMember returns the next member that can afford n bytes, round-robining
@@ -344,7 +364,7 @@ func (g *connGroup) runDownlink(ctx context.Context, onErr func(string, error)) 
 				lastDeadline = time.Time{} // force a re-arm and keep serving
 				continue
 			}
-			onErr("group wg read", err)
+			onErr("group wg read", wgHopHint(err))
 			// The shared socket is genuinely gone. Retire the group so the
 			// members' next write fails and each client's watchdog rebuilds its
 			// slot — which re-joins and dials a working socket. Staying up would
