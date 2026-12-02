@@ -108,12 +108,10 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 		return "", err
 	}
 	authCtx, authCancel := context.WithTimeout(parentCtx, 3*time.Minute)
-	authRes, err := vkcalls.DoAuth(authCtx, c.logger, vkcalls.AuthSpec{
-		ShortID:  parseShortIDFromVKLink(cfg.Meeting),
-		Name:     displayName,
-		DeviceID: uuid.NewString(),
-		Solver:   solver,
-	})
+	c.mu.Lock()
+	cookieHeader := c.vkCookie
+	c.mu.Unlock()
+	authRes, err := c.mintPrimaryIdentity(authCtx, cfg, displayName, solver, cookieHeader)
 	authCancel()
 	if err != nil {
 		cancel()
@@ -185,7 +183,7 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 	// are minted only while they are still needed, one at a time, and anything
 	// that fails just leaves the pool smaller.
 	identities = append(identities, c.mintExtraIdentities(
-		parentCtx, cfg, displayName, solver, useTCP, numConns, len(relays), authRes.TurnUser, relayOverride)...)
+		parentCtx, cfg, displayName, solver, useTCP, numConns, len(relays), authRes.TurnUser, relayOverride, cookieHeader)...)
 
 	if exp := wgclient.EarliestExpiry(identities); !exp.IsZero() {
 		c.credsExpireUnix.Store(exp.Unix())
@@ -368,6 +366,34 @@ func adoptTUNWithSRTPBind(c *Client, tunFd int, srtpConns []net.Conn, wg wgclien
 	return nil
 }
 
+// mintPrimaryIdentity fetches the first TURN credential: the logged-in
+// (cookie) mint when a VK session was handed to us via
+// [Client.SetVKCookieAuth], the anonymous ladder otherwise. The cookie
+// path needs no captcha solver — the user already logged in.
+func (c *Client) mintPrimaryIdentity(
+	ctx context.Context,
+	cfg wgclient.Config,
+	displayName string,
+	solver sfu.VKCaptchaSolver,
+	cookieHeader string,
+) (*vkcalls.AuthResult, error) {
+	shortID := parseShortIDFromVKLink(cfg.Meeting)
+	deviceID := uuid.NewString()
+	if cookieHeader != "" {
+		return vkcalls.DoAuthWithCookies(ctx, c.logger, vkcalls.CookieAuthSpec{
+			ShortID:      shortID,
+			CookieHeader: cookieHeader,
+			DeviceID:     deviceID,
+		})
+	}
+	return vkcalls.DoAuth(ctx, c.logger, vkcalls.AuthSpec{
+		ShortID:  shortID,
+		Name:     displayName,
+		DeviceID: deviceID,
+		Solver:   solver,
+	})
+}
+
 // mintExtraIdentities runs the anonymous-join flow again for each identity the
 // pool still needs beyond the one already in hand.
 //
@@ -376,6 +402,11 @@ func adoptTUNWithSRTPBind(c *Client, tunFd int, srtpConns []net.Conn, wg wgclien
 // numConns, reuses anything still fresh from an earlier connect, stops at the
 // first failure instead of marching through the rest, and never turns a failure
 // into a connect error — a smaller pool is a slower tunnel, not a broken one.
+//
+// With a logged-in VK session (cookieHeader != "") it returns nothing: every
+// extra mint would be the SAME logged-in user, whose quota the primary
+// identity already holds, so a second identity adds no allocations — and
+// there is no captcha to widen through either.
 func (c *Client) mintExtraIdentities(
 	ctx context.Context,
 	cfg wgclient.Config,
@@ -385,7 +416,12 @@ func (c *Client) mintExtraIdentities(
 	numConns, relays int,
 	primaryUser string,
 	relayOverride []wgclient.TURNRelay,
+	cookieHeader string,
 ) []wgclient.TURNIdentity {
+	if cookieHeader != "" {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth — one identity is all the logged-in user's quota allows; skipping extra identities")
+		return nil
+	}
 	// relays is what the FIRST identity was given. A later one could in principle
 	// be handed a different number; that only makes this estimate slightly off,
 	// because the planner lays slots out from each identity's own relay list.
@@ -432,12 +468,7 @@ func (c *Client) mintExtraIdentities(
 		c.emitPhase("vk_auth", fmt.Sprintf("identity %d of %d — solve the captcha to widen the tunnel", have+1, want))
 
 		authCtx, authCancel := context.WithTimeout(ctx, 3*time.Minute)
-		res, err := vkcalls.DoAuth(authCtx, c.logger, vkcalls.AuthSpec{
-			ShortID:  parseShortIDFromVKLink(cfg.Meeting),
-			Name:     displayName,
-			DeviceID: uuid.NewString(),
-			Solver:   solver,
-		})
+		res, err := c.mintPrimaryIdentity(authCtx, cfg, displayName, solver, "")
 		authCancel()
 		if err != nil {
 			// Cancelled captcha, timeout, VK refusing another anonymous join —

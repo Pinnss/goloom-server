@@ -19,6 +19,7 @@ const (
 	ErrHandshake         = 4 // in-tunnel HELLO/ACK timed out
 	ErrAlreadyConnected  = 5 // Connect called while a session is live
 	ErrCancelled         = 6 // context cancelled (Disconnect/app shutdown)
+	ErrVKLoginRequired   = 7 // VK rejected the stored login cookie — sign in again
 )
 
 // errorCodeName is the canonical lowercase identifier used in error
@@ -37,6 +38,8 @@ func errorCodeName(c int) string {
 		return "already_connected"
 	case ErrCancelled:
 		return "cancelled"
+	case ErrVKLoginRequired:
+		return "vk_login_required"
 	default:
 		return "unknown"
 	}
@@ -103,6 +106,10 @@ func classify(err error) error {
 		return mobileErr(ErrPeerWaitTimeout, err)
 	case strings.Contains(msg, "handshake"):
 		return mobileErr(ErrHandshake, err)
+	case strings.Contains(msg, "vk cookie rejected"):
+		// The stored VK login died (expired/invalidated) — retrying the
+		// same connect cannot help, the user must sign in again.
+		return mobileErr(ErrVKLoginRequired, err)
 	}
 	return mobileErr(ErrUnknown, err)
 }

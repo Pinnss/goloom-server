@@ -164,6 +164,13 @@ type Client struct {
 	// handover out without reconnecting would otherwise keep a relay out of
 	// use on a path where it works perfectly well.
 	srtpPool atomic.Pointer[wgclient.SRTPPool]
+
+	// vkCookie is the logged-in VK session cookie header ("remixsid=…; p=…"),
+	// set via [Client.SetVKCookieAuth]. Non-empty switches the vk-turn-srtp
+	// connect path from the anonymous join to the logged-in mint
+	// (vkcalls.DoAuthWithCookies) — the path that keeps working when VK
+	// closes anonymous call join.
+	vkCookie string
 }
 
 // NotePathChange tells the running vk-turn-srtp session that the network
@@ -178,6 +185,27 @@ type Client struct {
 func (c *Client) NotePathChange() {
 	if pool := c.srtpPool.Load(); pool != nil {
 		pool.NotePathChange()
+	}
+}
+
+// SetVKCookieAuth hands the logged-in VK session to the next
+// vk-turn-srtp connect. Pass "" to fall back to the anonymous ladder.
+//
+// The native side harvests the cookie pair in a login WebView (VK signs
+// the user in, any 2FA included) and calls this right before
+// [Client.ConnectVKTurnSRTP]. The cookie is a credential: the app keeps
+// it in its own storage, never in the exported connection link.
+//
+// Safe to call at any time, including with nothing connected.
+func (c *Client) SetVKCookieAuth(cookieHeader string) {
+	cookieHeader = strings.TrimSpace(cookieHeader)
+	c.mu.Lock()
+	c.vkCookie = cookieHeader
+	c.mu.Unlock()
+	if cookieHeader != "" {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth enabled (%d chars); the next connect mints TURN credentials as the logged-in user", len(cookieHeader))
+	} else {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth cleared; the next connect uses the anonymous ladder")
 	}
 }
 
