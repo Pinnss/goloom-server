@@ -157,6 +157,28 @@ type Client struct {
 	// used to leave tx/rx at zero forever, which made a stalled tunnel
 	// indistinguishable from an idle one in the UI.
 	srtpBind atomic.Pointer[wgclient.SRTPBind]
+
+	// srtpPool is the TURN allocations behind that bind. Held so
+	// [Client.NotePathChange] can reach their relay marks: what a relay did
+	// on one network says nothing about the next, and a session that rides a
+	// handover out without reconnecting would otherwise keep a relay out of
+	// use on a path where it works perfectly well.
+	srtpPool atomic.Pointer[wgclient.SRTPPool]
+}
+
+// NotePathChange tells the running vk-turn-srtp session that the network
+// underneath it has changed, so every relay mark is dropped and the next dial
+// takes the relay list from the top again.
+//
+// Safe to call at any time, including with nothing connected. It is NOT a
+// reconnect: a reconnect builds a fresh pool and clears the marks by itself.
+// This is for the handover the app rides out in place — autoReconnect off, or
+// a change inside the reconnect throttle — where the session carries on and
+// the marks would otherwise outlive the path that earned them.
+func (c *Client) NotePathChange() {
+	if pool := c.srtpPool.Load(); pool != nil {
+		pool.NotePathChange()
+	}
 }
 
 // NewClient returns an idle Client. Hook up SetSocketProtector and
@@ -635,6 +657,7 @@ func (c *Client) Disconnect() {
 	if bind := c.srtpBind.Swap(nil); bind != nil {
 		_ = bind.Shutdown()
 	}
+	c.srtpPool.Store(nil)
 	c.credsExpireUnix.Store(0)
 }
 

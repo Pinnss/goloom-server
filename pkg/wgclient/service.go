@@ -185,6 +185,19 @@ type VKTurnSRTPParams struct {
 	// MTU for the WG interface. Zero → impl default (1280 for SRTP).
 	MTU int `json:"mtu,omitempty"`
 
+	// TurnServers is the relay override, in the one-line spelling
+	// [ParseTURNServers] reads: "host:port[:quota[:pace]]" entries, with
+	// [TURNServersVK] standing for VK's own relays in its place. Empty is no
+	// override — the credential's own VK relays, with VK's defaults.
+	//
+	// It is a string rather than a parsed list because that is what crosses
+	// every boundary it has to cross: the operator types it into the admin
+	// panel, it rides in the connection link as one field, and the gomobile
+	// bridge hands it to Kotlin as a string. Parsing happens once, where the
+	// pool is built, so a malformed list is reported against the session that
+	// would have used it.
+	TurnServers string `json:"turn_servers,omitempty"`
+
 	// UseUDPForTURN forces the iOS↔TURN control channel onto UDP.
 	// Default false → TCP, which matches anton48 build128+ default
 	// and bypasses VK's per-credential allocation-rate throttle

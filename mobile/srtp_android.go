@@ -133,12 +133,32 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 
 	// ── TURN allocate + DTLS-SRTP handshake (N parallel) ───────────
 	turnEndpoints := mobileFilterTurnEndpoints(authRes.TurnURLs)
-	if len(turnEndpoints) == 0 {
+
+	// The relay override from the link, if the operator set one. Parsed here,
+	// once, so a malformed list fails the connect with a message naming the
+	// bad entry instead of surfacing as an unreachable relay later.
+	relayOverride, err := wgclient.ParseTURNServers(cfg.VKTurnSRTP.TurnServers)
+	if err != nil {
 		cancel()
-		err := mobileErr(ErrSessionSetup, errors.New("VK returned no UDP TURN endpoints (all turns://)"))
+		typed := mobileErr(ErrInvalidConnString, fmt.Errorf("turn relay list: %w", err))
+		c.recordErr(typed)
+		c.emitPhase("error", typed.Error())
+		return "", typed
+	}
+	// Expanded against THIS credential's own relays: $vkurls stands for the
+	// addresses VK named for it, and a fixed entry stands on its own — so an
+	// operator's own relay still works on a join where VK named none.
+	relays := wgclient.ExpandTURNRelays(relayOverride, turnEndpoints)
+	if len(relays) == 0 {
+		cancel()
+		err := mobileErr(ErrSessionSetup, errors.New("no usable TURN relays: VK returned none over UDP (all turns://) and the link names no override"))
 		c.recordErr(err)
 		c.emitPhase("error", err.Error())
 		return "", err
+	}
+	if len(relayOverride) > 0 {
+		c.logger.Printf("vk-turn-srtp: relay list from the link: %s (expanded: %s)",
+			wgclient.FormatTURNRelays(relayOverride), wgclient.FormatTURNRelays(relays))
 	}
 	numConns := cfg.VKTurnSRTP.NumConnections
 	if numConns <= 0 {
@@ -156,6 +176,7 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 			UseTCP:   useTCP,
 		},
 		Endpoints: turnEndpoints,
+		Relays:    relays,
 	}}
 
 	// VK's quota is per credential, so one identity caps the tunnel at
@@ -164,7 +185,7 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 	// are minted only while they are still needed, one at a time, and anything
 	// that fails just leaves the pool smaller.
 	identities = append(identities, c.mintExtraIdentities(
-		parentCtx, cfg, displayName, solver, useTCP, numConns, len(turnEndpoints), authRes.TurnUser)...)
+		parentCtx, cfg, displayName, solver, useTCP, numConns, len(relays), authRes.TurnUser, relayOverride)...)
 
 	if exp := wgclient.EarliestExpiry(identities); !exp.IsZero() {
 		c.credsExpireUnix.Store(exp.Unix())
@@ -226,9 +247,11 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 	// Disconnect runs. The SRTP conns are owned by the SRTPBind via
 	// adoptTUNWithSRTPBind; allocs we close from a goroutine
 	// triggered by the cancel() on Disconnect.
+	c.srtpPool.Store(pool)
 	go func() {
 		<-parentCtx.Done()
 		pool.Close()
+		c.srtpPool.CompareAndSwap(pool, nil)
 	}()
 
 	c.running.Store(true)
@@ -361,6 +384,7 @@ func (c *Client) mintExtraIdentities(
 	useTCP bool,
 	numConns, relays int,
 	primaryUser string,
+	relayOverride []wgclient.TURNRelay,
 ) []wgclient.TURNIdentity {
 	// relays is what the FIRST identity was given. A later one could in principle
 	// be handed a different number; that only makes this estimate slightly off,
@@ -446,6 +470,10 @@ func (c *Client) mintExtraIdentities(
 				UseTCP:   useTCP,
 			},
 			Endpoints: eps,
+			// Expanded against THIS identity's relays, not the first
+			// one's: VK may name different addresses per join, and this
+			// credential holds quota only on its own.
+			Relays: wgclient.ExpandTURNRelays(relayOverride, eps),
 		})
 		c.logger.Printf("vk-turn-srtp: identity %d/%d ok — %d relay(s)", have+1, want, len(eps))
 	}
