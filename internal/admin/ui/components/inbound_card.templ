@@ -74,6 +74,9 @@ templ InboundCard(s inbound.Status) {
 		</dl>
 
 		if s.RelayListen != "" {
+			if s.RelayClientsSupported {
+				@RelayClients(s.RelayClients, s.RelayActive)
+			}
 			<div class="flex items-center justify-center bg-white rounded p-2">
 				<img src={ uipath.URL(ctx, "/api/inbounds/"+s.ID+"/vkturn-qr.png") } alt="vk-turn QR" class="max-w-[180px] aspect-square"/>
 			</div>

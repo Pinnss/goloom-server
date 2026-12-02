@@ -9,7 +9,11 @@
 // supervises them so a failure in one doesn't take down the others.
 package inbound
 
-import "time"
+import (
+	"time"
+
+	"github.com/Pinnss/goloom-server/internal/relay"
+)
 
 // Spec is the persistent description of an inbound — what gets serialised
 // to the server's YAML / JSON state.
@@ -177,6 +181,18 @@ type VKTurnSpec struct {
 	// Auto-rolled at create-time by the admin form when UseWrap is on.
 	WrapKeyHex string `yaml:"wrap_key_hex,omitempty" json:"-"`
 
+	// TurnServerOverride is the relay list handed to clients in their
+	// connection link: "host:port[:quota[:pace]]" entries, comma-separated,
+	// with "$vkurls" standing for the relays VK itself names.
+	//
+	// The server does not dial these — it is a listener. It carries the field
+	// because the operator who runs a TURN relay of their own is the operator
+	// who administers this panel, and the alternative was telling every user
+	// to type the list into their client by hand. A client that can fall back
+	// to VK keeps working when the operator's relay stops answering:
+	// "my.relay.example:3478:0:0,$vkurls".
+	TurnServerOverride string `yaml:"turn_server_override,omitempty" json:"turn_server_override,omitempty"`
+
 	// PresharedKey — 32-byte base64 WG preshared key that the
 	// auto-provisioned WG interface uses for this inbound's peer.
 	// anton48 / Moroka8 client validates that the connection-link
@@ -210,4 +226,13 @@ type Status struct {
 	RelayActive   uint64 `json:"relay_active,omitempty"`
 	RelayAccepted uint64 `json:"relay_accepted,omitempty"`
 	RelayListen   string `json:"relay_listen,omitempty"`
+
+	// RelayClients is who is actually connected, one entry per client rather
+	// than per connection — a vk-turn-srtp client arrives as tens of
+	// allocations, so RelayActive alone cannot answer that question.
+	RelayClients []relay.ClientStatus `json:"relay_clients,omitempty"`
+
+	// RelayClientsSupported distinguishes "no clients" from "this relay does
+	// not track clients"; see [relay.Status.ClientsSupported].
+	RelayClientsSupported bool `json:"relay_clients_supported,omitempty"`
 }

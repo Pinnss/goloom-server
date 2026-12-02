@@ -1,0 +1,183 @@
+package components
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Pinnss/goloom-server/internal/relay"
+)
+
+// relayClientsShown caps the rendered rows. One announced client is one
+// device however many allocations it holds, so the list is normally short —
+// but a hello-less client gets a group per connection, and thirty of those
+// would bury the rest of the card.
+const relayClientsShown = 8
+
+// A healthy idle client is legitimately silent for a while: the generated
+// WireGuard config sets PersistentKeepalive = 25s
+// (internal/wgprovision/provisioner.go) and our own client sends its liveness
+// probe every 30s (pkg/wgclient/srtp_bind.go, probeInterval). Thresholds under
+// those floors paint every idle-but-fine client red, which is precisely the
+// false alarm this panel exists to avoid.
+const (
+	clientQuietWarn = 45 * time.Second // one beat missed — worth noticing
+	clientQuietDead = 90 * time.Second // three probe cycles — genuinely gone
+)
+
+// RelayClients lists who is connected to a relay inbound.
+//
+// Rendered expanded, not behind a <details>: the dashboard replaces the whole
+// card once per second from SSE, which would snap a collapsible shut on every
+// tick. It is also the answer the operator came for.
+templ RelayClients(clients []relay.ClientStatus, active uint64) {
+	<div class="mt-1">
+		<div class="flex items-baseline justify-between text-xs">
+			<span class="text-muted">{ clientsHeading(clients, active) }</span>
+			if len(clients) > relayClientsShown {
+				<span class="opacity-50">{ fmt.Sprintf("+%d ещё", len(clients)-relayClientsShown) }</span>
+			}
+		</div>
+		if len(clients) == 0 {
+			<p class={ "text-xs mt-0.5", noClientsClass(active) }>
+				{ noClientsHint(active) }
+			</p>
+		} else {
+			<ul class="flex flex-col gap-1 mt-1">
+				for i, c := range clients {
+					if i < relayClientsShown {
+						@relayClientRow(c)
+					}
+				}
+			</ul>
+		}
+	</div>
+}
+
+templ relayClientRow(c relay.ClientStatus) {
+	<li class="rounded border border-line px-2 py-1 text-xs">
+		<div class="flex items-baseline justify-between gap-2">
+			<span class="font-mono">{ shortClientID(c.ID) }</span>
+			<span class={ "font-mono", clientLiveClass(c) }>{ lastSeenLabel(c) }</span>
+		</div>
+		<div class="flex flex-wrap gap-x-3 gap-y-0.5 opacity-70 mt-0.5">
+			<span>{ connsLabel(c) }</span>
+			<span>{ "в сети " + humanDur(time.Since(c.Since)) }</span>
+		</div>
+		if len(c.Relays) > 0 {
+			<div class="font-mono opacity-50 break-all">{ relaysLabel(c.Relays) }</div>
+		}
+		<div class="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5 font-mono">
+			<span>{ fmt.Sprintf("↑ %d / %s", c.UpPackets, humanBytes(c.UpBytes)) }</span>
+			<span>{ fmt.Sprintf("↓ %d / %s", c.DownPackets, humanBytes(c.DownBytes)) }</span>
+			if c.DownDropped > 0 {
+				<span class="text-danger">{ fmt.Sprintf("drop %d пак.", c.DownDropped) }</span>
+			}
+		</div>
+		if !c.Announced {
+			<div class="opacity-50 mt-0.5">
+				{ "без group-hello — старый клиент, каждая аллокация идёт отдельной строкой" }
+			</div>
+		}
+	</li>
+}
+
+// clientsHeading counts DEVICES, not groups. A hello-less client gets a group
+// per connection, so counting groups would report one old phone on thirty
+// allocations as thirty clients.
+func clientsHeading(clients []relay.ClientStatus, active uint64) string {
+	named, anon := 0, 0
+	for _, c := range clients {
+		if c.Announced {
+			named++
+		} else {
+			anon++
+		}
+	}
+	if anon == 0 {
+		return fmt.Sprintf("Клиенты: %d (аллокаций %d)", named, active)
+	}
+	return fmt.Sprintf("Клиенты: %d + %d неопознанных аллокаций (всего %d)", named, anon, active)
+}
+
+// noClientsHint separates "nobody has connected" from the state that cost a
+// live outage: connections are up, yet no client has been grouped behind
+// them, which means nothing can be carrying traffic.
+func noClientsHint(active uint64) string {
+	if active > 0 {
+		return fmt.Sprintf("%d соединений есть, но ни одного клиента — трафик не идёт", active)
+	}
+	return "никто не подключен"
+}
+
+// noClientsClass makes the broken state loud. Connections up with nobody
+// behind them is the signature of the tunnel that reports "connected" and
+// carries nothing — rendering the one line that says so at half opacity is
+// how an outage hides in plain sight.
+func noClientsClass(active uint64) string {
+	if active > 0 {
+		return "text-danger"
+	}
+	return "opacity-50"
+}
+
+func shortClientID(id string) string {
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:12] + "…"
+}
+
+func connsLabel(c relay.ClientStatus) string {
+	return fmt.Sprintf("%d аллок.", c.Conns)
+}
+
+func relaysLabel(rs []relay.RelayUse) string {
+	parts := make([]string, 0, len(rs))
+	for _, r := range rs {
+		parts = append(parts, fmt.Sprintf("%s ×%d", r.Addr, r.Conns))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// lastSeenLabel answers "is this client actually passing traffic", which is
+// the one thing a connection count cannot tell you.
+func lastSeenLabel(c relay.ClientStatus) string {
+	if c.LastSeen.IsZero() {
+		return "молчит"
+	}
+	return humanDur(time.Since(c.LastSeen)) + " назад"
+}
+
+// clientLiveClass colours the last-seen stamp against the keepalive floors
+// above, so only a client that has missed several beats reads as a problem.
+func clientLiveClass(c relay.ClientStatus) string {
+	switch {
+	case c.LastSeen.IsZero():
+		return "text-danger"
+	case time.Since(c.LastSeen) > clientQuietDead:
+		return "text-danger"
+	case time.Since(c.LastSeen) > clientQuietWarn:
+		return "text-warn"
+	default:
+		return "text-accent"
+	}
+}
+
+// humanDur renders a coarse duration — the card refreshes every second, so
+// sub-second precision would only flicker.
+func humanDur(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%dс", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dм", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dч %dм", int(d.Hours()), int(d.Minutes())%60)
+	default:
+		return fmt.Sprintf("%dд %dч", int(d.Hours())/24, int(d.Hours())%24)
+	}
+}

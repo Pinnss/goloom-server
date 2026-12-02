@@ -475,6 +475,8 @@ func (r *Runner) Status() Status {
 		st.RelayActive = rs.ActiveConnections
 		st.RelayAccepted = rs.TotalAccepted
 		st.RelayListen = rs.ListenAddr
+		st.RelayClients = rs.Clients
+		st.RelayClientsSupported = rs.ClientsSupported
 		if rs.LastErr != "" && st.LastError == "" {
 			st.LastError = rs.LastErr
 		}
