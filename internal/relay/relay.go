@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 )
 
 // Kind names a registered relay type. Mirrors sfu.Kind but stays in
@@ -111,6 +112,57 @@ type Status struct {
 	ActiveConnections uint64 `json:"active_connections"`
 	TotalAccepted     uint64 `json:"total_accepted"`
 	LastErr           string `json:"last_err,omitempty"`
+
+	// Clients is one entry per logical client, announced ones first and
+	// newest within each class.
+	Clients []ClientStatus `json:"clients,omitempty"`
+
+	// ClientsSupported says whether this relay knows what a client is above
+	// the connection. Without it an empty Clients is ambiguous, and the two
+	// readings are opposites: "live connections with nobody grouped behind
+	// them" is an outage, while "this relay never groups anything" is a
+	// healthy legacy vk-turn inbound. A UI that cannot tell them apart raises
+	// a permanent false alarm on the second.
+	ClientsSupported bool `json:"clients_supported,omitempty"`
+}
+
+// ClientStatus describes one logical client of a relay — what an operator
+// means by "who is connected".
+//
+// A connection is NOT a client: a vk-turn-srtp client spreads its WireGuard
+// traffic over tens of TURN allocations, each arriving as its own SRTP
+// session, and only the group id it announces ties them back to one device.
+// Counting connections therefore says how much plumbing is up, never how many
+// people are on.
+type ClientStatus struct {
+	// ID identifies the client as it identifies itself — for vk-turn-srtp the
+	// hex group id, which is stable across that client's reconnects.
+	ID string `json:"id"`
+
+	// Announced is false when the relay had to mint the ID itself because the
+	// client never named one. Such a client gets a group per connection, so a
+	// row of them is one device, not many.
+	Announced bool `json:"announced"`
+
+	Conns  int        `json:"conns"`
+	Relays []RelayUse `json:"relays,omitempty"`
+
+	Since    time.Time `json:"since"`
+	LastSeen time.Time `json:"last_seen"`
+
+	UpPackets   uint64 `json:"up_packets"`
+	UpBytes     uint64 `json:"up_bytes"`
+	DownPackets uint64 `json:"down_packets"`
+	DownBytes   uint64 `json:"down_bytes"`
+	DownDropped uint64 `json:"down_dropped"`
+}
+
+// RelayUse is how many of a client's connections arrive via one relay
+// address. VK hands out two relays per identity, so the split shows whether a
+// client is actually using both.
+type RelayUse struct {
+	Addr  string `json:"addr"`
+	Conns int    `json:"conns"`
 }
 
 // Relay is the registered factory. A relay impl owns its Kind — see

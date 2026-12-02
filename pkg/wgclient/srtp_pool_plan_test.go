@@ -41,7 +41,7 @@ func TestPlanSlotsAlternatesRelaysWithinAnIdentity(t *testing.T) {
 	plan := planSlots([]TURNIdentity{ident("a", "r1:1", "r2:1")}, 4)
 	seen := map[string]int{}
 	for _, sp := range plan {
-		seen[sp.endpoint]++
+		seen[sp.preferred()]++
 	}
 	if len(seen) != 2 {
 		t.Fatalf("used %d relays, want 2 (%v)", len(seen), seen)
@@ -76,8 +76,8 @@ func TestPlanSlotsSkipsIdentitiesWithoutRelays(t *testing.T) {
 		if sp.identity != 1 {
 			t.Fatalf("slot %d used identity %d, want the one with relays", i, sp.identity)
 		}
-		if sp.endpoint == "" {
-			t.Fatalf("slot %d has an empty endpoint", i)
+		if sp.preferred() == "" {
+			t.Fatalf("slot %d has no candidate relay", i)
 		}
 	}
 }
@@ -94,7 +94,8 @@ func TestPlanSlotsIsDeterministic(t *testing.T) {
 			t.Fatalf("plan length changed between calls: %d vs %d", len(again), len(first))
 		}
 		for i := range first {
-			if again[i] != first[i] {
+			if again[i].identity != first[i].identity ||
+				FormatTURNRelays(again[i].relays) != FormatTURNRelays(first[i].relays) {
 				t.Fatalf("slot %d moved: %+v vs %+v", i, again[i], first[i])
 			}
 		}
@@ -165,8 +166,11 @@ func TestPoolRefusesExpiredCredentialWithoutAskingVK(t *testing.T) {
 	expired := fmt.Sprintf("%d:583728693388", time.Now().Add(-time.Minute).Unix())
 	p := &SRTPPool{
 		identities: []TURNIdentity{{Creds: TURNCreds{Username: expired}, Endpoints: []string{"r1:1"}}},
-		plan:       []slotPlan{{identity: 0, endpoint: "r1:1"}},
+		plan:       []slotPlan{{identity: 0, relays: []TURNRelay{{Addr: "r1:1"}}}},
 		allocs:     make([]*TURNAllocation, 1),
+		relayOf:    make([]TURNRelay, 1),
+		health:     newRelayHealth(),
+		live:       map[string]int{},
 	}
 	_, err := p.dial(context.Background(), 0)
 	if err == nil {
@@ -186,8 +190,11 @@ func TestPoolDoesNotRefuseLiveCredential(t *testing.T) {
 	live := fmt.Sprintf("%d:583728693388", time.Now().Add(time.Hour).Unix())
 	p := &SRTPPool{
 		identities: []TURNIdentity{{Creds: TURNCreds{Username: live}, Endpoints: []string{"127.0.0.1:1"}}},
-		plan:       []slotPlan{{identity: 0, endpoint: "127.0.0.1:1"}},
+		plan:       []slotPlan{{identity: 0, relays: []TURNRelay{{Addr: "127.0.0.1:1"}}}},
 		allocs:     make([]*TURNAllocation, 1),
+		relayOf:    make([]TURNRelay, 1),
+		health:     newRelayHealth(),
+		live:       map[string]int{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
