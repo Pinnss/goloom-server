@@ -25,14 +25,91 @@ package wgclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/stun/v3"
 	"github.com/pion/turn/v5"
 )
+
+// ErrPeerRefused reports that the relay allocated, then REFUSED the
+// permission for our peer — it answered CreatePermission with an error,
+// usually in milliseconds.
+//
+// It is worth its own error because it is a verdict on the RELAY, not on the
+// network and not on the credential: the relay will not forward to the goloom
+// server, whatever we retry. Before this existed [AllocateTURN] discarded the
+// error entirely, so the refusal surfaced fifteen seconds later as a DTLS
+// handshake timeout, indistinguishable from a server that was merely slow —
+// and the slot, pinned to that one relay for life, met it again on every
+// redial. On the Android VK-inbound path, where VK names two relays, that cost
+// every slot that happened to land on the refusing one.
+//
+// The relay is marked on it at once (relayhealth.go): nobody but the relay
+// decides this, so the fact needs no witness from a second relay.
+var ErrPeerRefused = errors.New("TURN relay refused the permission for our peer")
+
+// permissionErrorResponse is pion's text for an error-class answer to
+// CreatePermission that carries NO ERROR-CODE attribute — pion/stun renders a
+// message type as "<method> <class>", and the client returns
+// fmt.Errorf("%s", res.Type) when the code attribute is missing or unreadable
+// (pinned against pion/turn v5.0.3 internal/client/udp_conn.go
+// CreatePermissions and pion/stun v3.1.2 MessageType.String). A coded refusal
+// comes back typed instead, and is matched as such below.
+const permissionErrorResponse = "CreatePermission error response"
+
+// IsPeerRefused reports whether err is a relay refusing a permission for our
+// peer, as opposed to any other TURN failure.
+//
+// NARROW on purpose. 403 Forbidden is the server's policy on this peer
+// (RFC 5766 §9) and an error response with no code at all is pion's own
+// permission handler turning the peer down — both are verdicts on the relay.
+// Everything else is deliberately NOT one:
+//
+//   - 400 Bad Request and 437 Allocation Mismatch mean "no allocation for
+//     this 5-tuple" on a VK relay — a changed NAT mapping, an event of the
+//     path rather than of the relay;
+//   - 401 Unauthorized and 438 Stale Nonce are the credential's business;
+//   - 486 Allocation Quota Reached is the identity at its ceiling
+//     ([ErrTURNQuota]) and says nothing about whether this relay can reach
+//     our peer.
+//
+// A 403 on the PERMISSION is not an auth failure either: the same credential
+// made the allocation a moment earlier, so re-minting it would buy the same
+// refusal on the next attempt.
+func IsPeerRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrPeerRefused) {
+		return true
+	}
+	var te *stun.TurnError
+	if errors.As(err, &te) {
+		return te.StunMessageType.Method == stun.MethodCreatePermission &&
+			te.StunMessageType.Class == stun.ClassErrorResponse &&
+			te.ErrorCodeAttr.Code == stun.CodeForbidden
+	}
+	// The uncoded case has no type to match on, only pion's text. Read what
+	// follows it, so a coded error that reaches us as a string — a future pion
+	// that stops returning the typed value — is still judged by its code
+	// rather than swept in wholesale.
+	msg := err.Error()
+	i := strings.Index(msg, permissionErrorResponse)
+	if i < 0 {
+		return false
+	}
+	rest := msg[i+len(permissionErrorResponse):]
+	if !strings.HasPrefix(rest, " (error ") {
+		return true
+	}
+	return strings.HasPrefix(rest, " (error 403:")
+}
 
 // TURNAllocation owns the underlying TURN client + the conn it runs
 // over (UDP or TCP, see TURNCreds.UseTCP). Closing it tears both
@@ -178,13 +255,27 @@ func AllocateTURN(ctx context.Context, turnAddr, peerAddrStr string, creds TURNC
 		return nil, fmt.Errorf("turn Allocate: %w", err)
 	}
 
-	// CreatePermission for the peer so the TURN relay forwards
-	// inbound packets from peerAddr back to us. pion/turn does this
-	// automatically on first WriteTo, but we do it eagerly to fail
-	// fast (and to populate the relay's permission table before the
-	// DTLS handshake's first ClientHello).
+	// CreatePermission for the peer so the TURN relay forwards inbound
+	// packets from peerAddr back to us. pion/turn does this automatically on
+	// first WriteTo, but we do it eagerly to fail fast (and to populate the
+	// relay's permission table before the DTLS handshake's first ClientHello).
+	//
+	// Its error is READ, which it was not until now. pion returns the
+	// CreatePermission failure straight out of WriteTo, so a relay that will
+	// not forward to the goloom server says so here, in milliseconds — and
+	// discarding that turned a knowable fact into a fifteen-second handshake
+	// timeout on every redial of a slot that could never work. A refusal
+	// comes back wrapped in [ErrPeerRefused] so the pool can mark the relay
+	// and move the slot; any other write error is left alone, because an
+	// allocation that is otherwise healthy should not be thrown away over one
+	// probe datagram the relay may simply have dropped.
 	if err := relayConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err == nil {
-		_, _ = relayConn.WriteTo([]byte{0}, peerUDP)
+		if _, err := relayConn.WriteTo([]byte{0}, peerUDP); IsPeerRefused(err) {
+			_ = relayConn.Close()
+			client.Close()
+			closeUnderlay()
+			return nil, fmt.Errorf("%w: %s refused %s: %v", ErrPeerRefused, turnAddr, peerAddrStr, err)
+		}
 	}
 
 	return &TURNAllocation{

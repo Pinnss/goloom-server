@@ -35,6 +35,11 @@ type vkTurnProxyLinkSettings struct {
 	DNSServers     string `json:"dnsServers"`
 	NumConnections int    `json:"numConnections"`
 	MTU            int    `json:"mtu"`
+
+	// TurnServerOverride is the relay list. The field name is anton48's own
+	// (their ServerProfile.turnServerOverride), so a link goloom emits is
+	// read by their iOS client and one of theirs by ours.
+	TurnServerOverride string `json:"turnServerOverride,omitempty"`
 }
 
 type vkTurnProxyLinkEnvelope struct {
@@ -113,6 +118,12 @@ func FromVKTurnProxyLink(s string) (Config, error) {
 	if st.PrivateKey == "" || st.PeerPublicKey == "" || st.TunnelAddress == "" {
 		return Config{}, fmt.Errorf("missing WG identity (privateKey / peerPublicKey / tunnelAddress)")
 	}
+	// Checked HERE, where the operator can still be told which entry is
+	// wrong, rather than at connect time where it would read as a network
+	// failure. The parse is thrown away; the pool parses it again for real.
+	if _, err := ParseTURNServers(st.TurnServerOverride); err != nil {
+		return Config{}, fmt.Errorf("turnServerOverride: %w", err)
+	}
 
 	cfg := Config{
 		Transport:  transport,
@@ -132,6 +143,7 @@ func FromVKTurnProxyLink(s string) (Config, error) {
 			WrapKeyHex:     st.WrapKeyHex,
 			NumConnections: st.NumConnections,
 			MTU:            st.MTU,
+			TurnServers:    st.TurnServerOverride,
 		},
 	}
 	if dns := strings.TrimSpace(st.DNSServers); dns != "" {

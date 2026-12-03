@@ -108,12 +108,10 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 		return "", err
 	}
 	authCtx, authCancel := context.WithTimeout(parentCtx, 3*time.Minute)
-	authRes, err := vkcalls.DoAuth(authCtx, c.logger, vkcalls.AuthSpec{
-		ShortID:  parseShortIDFromVKLink(cfg.Meeting),
-		Name:     displayName,
-		DeviceID: uuid.NewString(),
-		Solver:   solver,
-	})
+	c.mu.Lock()
+	cookieHeader := c.vkCookie
+	c.mu.Unlock()
+	authRes, err := c.mintPrimaryIdentity(authCtx, cfg, displayName, solver, cookieHeader)
 	authCancel()
 	if err != nil {
 		cancel()
@@ -133,12 +131,32 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 
 	// ── TURN allocate + DTLS-SRTP handshake (N parallel) ───────────
 	turnEndpoints := mobileFilterTurnEndpoints(authRes.TurnURLs)
-	if len(turnEndpoints) == 0 {
+
+	// The relay override from the link, if the operator set one. Parsed here,
+	// once, so a malformed list fails the connect with a message naming the
+	// bad entry instead of surfacing as an unreachable relay later.
+	relayOverride, err := wgclient.ParseTURNServers(cfg.VKTurnSRTP.TurnServers)
+	if err != nil {
 		cancel()
-		err := mobileErr(ErrSessionSetup, errors.New("VK returned no UDP TURN endpoints (all turns://)"))
+		typed := mobileErr(ErrInvalidConnString, fmt.Errorf("turn relay list: %w", err))
+		c.recordErr(typed)
+		c.emitPhase("error", typed.Error())
+		return "", typed
+	}
+	// Expanded against THIS credential's own relays: $vkurls stands for the
+	// addresses VK named for it, and a fixed entry stands on its own — so an
+	// operator's own relay still works on a join where VK named none.
+	relays := wgclient.ExpandTURNRelays(relayOverride, turnEndpoints)
+	if len(relays) == 0 {
+		cancel()
+		err := mobileErr(ErrSessionSetup, errors.New("no usable TURN relays: VK returned none over UDP (all turns://) and the link names no override"))
 		c.recordErr(err)
 		c.emitPhase("error", err.Error())
 		return "", err
+	}
+	if len(relayOverride) > 0 {
+		c.logger.Printf("vk-turn-srtp: relay list from the link: %s (expanded: %s)",
+			wgclient.FormatTURNRelays(relayOverride), wgclient.FormatTURNRelays(relays))
 	}
 	numConns := cfg.VKTurnSRTP.NumConnections
 	if numConns <= 0 {
@@ -156,6 +174,7 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 			UseTCP:   useTCP,
 		},
 		Endpoints: turnEndpoints,
+		Relays:    relays,
 	}}
 
 	// VK's quota is per credential, so one identity caps the tunnel at
@@ -164,7 +183,7 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 	// are minted only while they are still needed, one at a time, and anything
 	// that fails just leaves the pool smaller.
 	identities = append(identities, c.mintExtraIdentities(
-		parentCtx, cfg, displayName, solver, useTCP, numConns, len(turnEndpoints), authRes.TurnUser)...)
+		parentCtx, cfg, displayName, solver, useTCP, numConns, len(relays), authRes.TurnUser, relayOverride, cookieHeader)...)
 
 	if exp := wgclient.EarliestExpiry(identities); !exp.IsZero() {
 		c.credsExpireUnix.Store(exp.Unix())
@@ -226,9 +245,11 @@ func (c *Client) ConnectVKTurnSRTP(connectionString string, tunFd int) (string, 
 	// Disconnect runs. The SRTP conns are owned by the SRTPBind via
 	// adoptTUNWithSRTPBind; allocs we close from a goroutine
 	// triggered by the cancel() on Disconnect.
+	c.srtpPool.Store(pool)
 	go func() {
 		<-parentCtx.Done()
 		pool.Close()
+		c.srtpPool.CompareAndSwap(pool, nil)
 	}()
 
 	c.running.Store(true)
@@ -345,6 +366,34 @@ func adoptTUNWithSRTPBind(c *Client, tunFd int, srtpConns []net.Conn, wg wgclien
 	return nil
 }
 
+// mintPrimaryIdentity fetches the first TURN credential: the logged-in
+// (cookie) mint when a VK session was handed to us via
+// [Client.SetVKCookieAuth], the anonymous ladder otherwise. The cookie
+// path needs no captcha solver — the user already logged in.
+func (c *Client) mintPrimaryIdentity(
+	ctx context.Context,
+	cfg wgclient.Config,
+	displayName string,
+	solver sfu.VKCaptchaSolver,
+	cookieHeader string,
+) (*vkcalls.AuthResult, error) {
+	shortID := parseShortIDFromVKLink(cfg.Meeting)
+	deviceID := uuid.NewString()
+	if cookieHeader != "" {
+		return vkcalls.DoAuthWithCookies(ctx, c.logger, vkcalls.CookieAuthSpec{
+			ShortID:      shortID,
+			CookieHeader: cookieHeader,
+			DeviceID:     deviceID,
+		})
+	}
+	return vkcalls.DoAuth(ctx, c.logger, vkcalls.AuthSpec{
+		ShortID:  shortID,
+		Name:     displayName,
+		DeviceID: deviceID,
+		Solver:   solver,
+	})
+}
+
 // mintExtraIdentities runs the anonymous-join flow again for each identity the
 // pool still needs beyond the one already in hand.
 //
@@ -353,6 +402,11 @@ func adoptTUNWithSRTPBind(c *Client, tunFd int, srtpConns []net.Conn, wg wgclien
 // numConns, reuses anything still fresh from an earlier connect, stops at the
 // first failure instead of marching through the rest, and never turns a failure
 // into a connect error — a smaller pool is a slower tunnel, not a broken one.
+//
+// With a logged-in VK session (cookieHeader != "") it returns nothing: every
+// extra mint would be the SAME logged-in user, whose quota the primary
+// identity already holds, so a second identity adds no allocations — and
+// there is no captcha to widen through either.
 func (c *Client) mintExtraIdentities(
 	ctx context.Context,
 	cfg wgclient.Config,
@@ -361,7 +415,13 @@ func (c *Client) mintExtraIdentities(
 	useTCP bool,
 	numConns, relays int,
 	primaryUser string,
+	relayOverride []wgclient.TURNRelay,
+	cookieHeader string,
 ) []wgclient.TURNIdentity {
+	if cookieHeader != "" {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth — one identity is all the logged-in user's quota allows; skipping extra identities")
+		return nil
+	}
 	// relays is what the FIRST identity was given. A later one could in principle
 	// be handed a different number; that only makes this estimate slightly off,
 	// because the planner lays slots out from each identity's own relay list.
@@ -408,12 +468,7 @@ func (c *Client) mintExtraIdentities(
 		c.emitPhase("vk_auth", fmt.Sprintf("identity %d of %d — solve the captcha to widen the tunnel", have+1, want))
 
 		authCtx, authCancel := context.WithTimeout(ctx, 3*time.Minute)
-		res, err := vkcalls.DoAuth(authCtx, c.logger, vkcalls.AuthSpec{
-			ShortID:  parseShortIDFromVKLink(cfg.Meeting),
-			Name:     displayName,
-			DeviceID: uuid.NewString(),
-			Solver:   solver,
-		})
+		res, err := c.mintPrimaryIdentity(authCtx, cfg, displayName, solver, "")
 		authCancel()
 		if err != nil {
 			// Cancelled captcha, timeout, VK refusing another anonymous join —
@@ -446,6 +501,10 @@ func (c *Client) mintExtraIdentities(
 				UseTCP:   useTCP,
 			},
 			Endpoints: eps,
+			// Expanded against THIS identity's relays, not the first
+			// one's: VK may name different addresses per join, and this
+			// credential holds quota only on its own.
+			Relays: wgclient.ExpandTURNRelays(relayOverride, eps),
 		})
 		c.logger.Printf("vk-turn-srtp: identity %d/%d ok — %d relay(s)", have+1, want, len(eps))
 	}

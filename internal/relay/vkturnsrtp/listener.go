@@ -168,14 +168,22 @@ func (l *listener) forwardUDP(conn net.Conn) {
 		group   *connGroup
 		groupID [groupIDLen]byte
 	)
-	join := func(id [groupIDLen]byte) bool {
+	// declaredPace is the per-connection downlink budget this client asked for
+	// (group.go, GroupPace). It is remembered because the declaration may
+	// arrive before the hello that creates the member it applies to, and it is
+	// re-applied on every join, so a conn that moves to another group after a
+	// path change keeps the pace its relay was named with.
+	declaredPace, hasPace := 0, false
+	// announced distinguishes an id the client named from one minted below for
+	// a client that never sent a hello; the admin surface shows the difference.
+	join := func(id [groupIDLen]byte, announced bool) bool {
 		// A group caught mid-teardown is transient — retry, which creates a
 		// fresh one — rather than dropping the session.
 		var g *connGroup
 		var needPump bool
 		for attempt := 0; attempt < 3; attempt++ {
 			var err error
-			g, needPump, err = l.groups.join(id, conn, dialWG, l.log)
+			g, needPump, err = l.groups.join(id, announced, conn, dialWG, l.log)
 			if err == nil {
 				break
 			}
@@ -193,6 +201,11 @@ func (l *listener) forwardUDP(conn net.Conn) {
 			l.groups.leave(group, conn)
 		}
 		group, groupID = g, id
+		if hasPace {
+			// The member exists only now, so this is where a declaration that
+			// arrived first takes effect.
+			g.setMemberPace(conn, declaredPace)
+		}
 		if needPump {
 			// The pump serves the GROUP, so it runs under the listener context,
 			// never under this member's session: one member leaving must not
@@ -251,6 +264,30 @@ func (l *listener) forwardUDP(conn net.Conn) {
 				logIOErr("srtp probe-echo write", err)
 				return
 			}
+			// The probe never reaches WireGuard, but it is the client saying
+			// it is alive — on an idle tunnel it may be the ONLY thing it
+			// says, so the admin surface must count it as contact or it
+			// reports a healthy client as dead.
+			if group != nil {
+				group.touch()
+			}
+			continue
+		}
+		if kib, ok := ParseGroupPace(buf[:n]); ok {
+			// The client is the only side that knows which relay this
+			// connection rides, so its declaration replaces our default
+			// per-allocation budget — a relay of the operator's own has no
+			// policer to pace around. Never forwarded to WireGuard, and
+			// counted as contact like the probe and the hello.
+			if !hasPace || kib != declaredPace {
+				l.log.Printf("vkturnsrtp: %s declared a downlink pace of %s",
+					conn.RemoteAddr(), paceText(kib))
+			}
+			declaredPace, hasPace = kib, true
+			if group != nil {
+				group.setMemberPace(conn, kib)
+				group.touch()
+			}
 			continue
 		}
 		if id, ok := ParseGroupHello(buf[:n]); ok {
@@ -258,8 +295,11 @@ func (l *listener) forwardUDP(conn net.Conn) {
 			// hello alongside its liveness probe so a single lost datagram
 			// cannot silently leave this allocation ungrouped. A different id
 			// moves this conn, which is how a client rotates after a path change.
-			if (group == nil || id != groupID) && !join(id) {
+			if (group == nil || id != groupID) && !join(id, true) {
 				return
+			}
+			if group != nil {
+				group.touch()
 			}
 			continue
 		}
@@ -270,7 +310,7 @@ func (l *listener) forwardUDP(conn net.Conn) {
 				logIOErr("group id", err)
 				return
 			}
-			if !join(groupID) {
+			if !join(groupID, false) {
 				return
 			}
 		}
@@ -287,6 +327,8 @@ func (l *listener) Status() relay.Status {
 		ListenAddr:        l.cfg.ListenAddr,
 		ActiveConnections: l.active.Load(),
 		TotalAccepted:     l.totalAccepted.Load(),
+		Clients:           l.groups.snapshot(),
+		ClientsSupported:  true,
 	}
 	select {
 	case <-l.ctx.Done():
@@ -314,6 +356,15 @@ func (l *listener) recordErr(err error) {
 	}
 	s := err.Error()
 	l.lastErr.Store(&s)
+}
+
+// paceText renders a declared pace for the log, where zero means the client
+// asked for no pacer at all rather than for a rate of nothing.
+func paceText(kib int) string {
+	if kib <= 0 {
+		return "none (its relay has no per-allocation policer)"
+	}
+	return fmt.Sprintf("%d KiB/s", kib)
 }
 
 // isProbePacket reports whether the payload is a client liveness probe

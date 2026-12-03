@@ -157,6 +157,56 @@ type Client struct {
 	// used to leave tx/rx at zero forever, which made a stalled tunnel
 	// indistinguishable from an idle one in the UI.
 	srtpBind atomic.Pointer[wgclient.SRTPBind]
+
+	// srtpPool is the TURN allocations behind that bind. Held so
+	// [Client.NotePathChange] can reach their relay marks: what a relay did
+	// on one network says nothing about the next, and a session that rides a
+	// handover out without reconnecting would otherwise keep a relay out of
+	// use on a path where it works perfectly well.
+	srtpPool atomic.Pointer[wgclient.SRTPPool]
+
+	// vkCookie is the logged-in VK session cookie header ("remixsid=…; p=…"),
+	// set via [Client.SetVKCookieAuth]. Non-empty switches the vk-turn-srtp
+	// connect path from the anonymous join to the logged-in mint
+	// (vkcalls.DoAuthWithCookies) — the path that keeps working when VK
+	// closes anonymous call join.
+	vkCookie string
+}
+
+// NotePathChange tells the running vk-turn-srtp session that the network
+// underneath it has changed, so every relay mark is dropped and the next dial
+// takes the relay list from the top again.
+//
+// Safe to call at any time, including with nothing connected. It is NOT a
+// reconnect: a reconnect builds a fresh pool and clears the marks by itself.
+// This is for the handover the app rides out in place — autoReconnect off, or
+// a change inside the reconnect throttle — where the session carries on and
+// the marks would otherwise outlive the path that earned them.
+func (c *Client) NotePathChange() {
+	if pool := c.srtpPool.Load(); pool != nil {
+		pool.NotePathChange()
+	}
+}
+
+// SetVKCookieAuth hands the logged-in VK session to the next
+// vk-turn-srtp connect. Pass "" to fall back to the anonymous ladder.
+//
+// The native side harvests the cookie pair in a login WebView (VK signs
+// the user in, any 2FA included) and calls this right before
+// [Client.ConnectVKTurnSRTP]. The cookie is a credential: the app keeps
+// it in its own storage, never in the exported connection link.
+//
+// Safe to call at any time, including with nothing connected.
+func (c *Client) SetVKCookieAuth(cookieHeader string) {
+	cookieHeader = strings.TrimSpace(cookieHeader)
+	c.mu.Lock()
+	c.vkCookie = cookieHeader
+	c.mu.Unlock()
+	if cookieHeader != "" {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth enabled (%d chars); the next connect mints TURN credentials as the logged-in user", len(cookieHeader))
+	} else {
+		c.logger.Printf("vk-turn-srtp: VK cookie auth cleared; the next connect uses the anonymous ladder")
+	}
 }
 
 // NewClient returns an idle Client. Hook up SetSocketProtector and
@@ -635,6 +685,7 @@ func (c *Client) Disconnect() {
 	if bind := c.srtpBind.Swap(nil); bind != nil {
 		_ = bind.Shutdown()
 	}
+	c.srtpPool.Store(nil)
 	c.credsExpireUnix.Store(0)
 }
 

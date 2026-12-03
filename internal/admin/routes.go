@@ -143,6 +143,10 @@ type createInboundReq struct {
 	VKTurnListenAddr string `json:"vk_turn_listen_addr"`
 	VKTurnUseWrap    bool   `json:"vk_turn_use_wrap"`
 
+	// VKTurnServerOverride is the relay list clients get in their link —
+	// see [inbound.VKTurnSpec.TurnServerOverride]. Optional.
+	VKTurnServerOverride string `json:"vk_turn_server_override"`
+
 	// AutoProvision asks the server to allocate a fresh wgN interface
 	// from the provisioner pool. If false, WGEndpoint must be supplied.
 	AutoProvision bool   `json:"auto_provision"`
@@ -209,9 +213,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		spec.VKTurn = &inbound.VKTurnSpec{
-			ListenAddr: req.VKTurnListenAddr,
-			VKLink:     req.Meeting,
-			UseWrap:    req.VKTurnUseWrap,
+			ListenAddr:         req.VKTurnListenAddr,
+			VKLink:             req.Meeting,
+			UseWrap:            req.VKTurnUseWrap,
+			TurnServerOverride: strings.TrimSpace(req.VKTurnServerOverride),
 		}
 		if req.VKTurnUseWrap {
 			key, err := generateWrapKey()
@@ -231,8 +236,9 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		spec.VKTurn = &inbound.VKTurnSpec{
-			ListenAddr: req.VKTurnListenAddr,
-			VKLink:     req.Meeting,
+			ListenAddr:         req.VKTurnListenAddr,
+			VKLink:             req.Meeting,
+			TurnServerOverride: strings.TrimSpace(req.VKTurnServerOverride),
 		}
 	default:
 		http.Error(w, "unknown transport: "+req.Transport, http.StatusBadRequest)
@@ -657,6 +663,8 @@ func (s *Server) buildVKTurnLink(id, vkLinkOverride string) (string, error) {
 		UseSrtp:          spec.Transport == "vk-turn-srtp",
 		DNSServers:       "8.8.8.8",
 		NumConnections:   10,
+
+		TurnServerOverride: spec.VKTurn.TurnServerOverride,
 	})
 	if err != nil {
 		return "", err

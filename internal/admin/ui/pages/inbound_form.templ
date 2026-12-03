@@ -85,6 +85,24 @@ templ InboundForm() {
 					Каждый vk-turn инбаунд должен слушать свой порт. Если на хосте уже работает legacy vk-turn-server на 56000 — поставь 56001+.
 				</p>
 			</div>
+			<div>
+				<label class="field-label">TURN relays (необязательно)</label>
+				<input
+					class="field-input"
+					name="vk_turn_server_override"
+					placeholder="my.relay.example:3478:0:0,$vkurls"
+				/>
+				<p class="text-xs opacity-60 mt-1">
+					Список релеев для клиента, через запятую, в порядке предпочтения:
+					<code>host:port[:quota[:pace]]</code>. <code>$vkurls</code> — релеи, которые
+					выдаёт сам VK, на этом месте. Пусто = только релеи VK (обычный случай).
+					<code>quota</code> — лимит аллокаций на одну личность (0 = без лимита),
+					<code>pace</code> — темп одного соединения в КиБ/с в обе стороны
+					(0 = без пейсера). Свой релей первым, VK в запас:
+					<code>my.relay.example:3478:0:0,$vkurls</code> — клиент сам пометит
+					переставший отвечать релей и уйдёт на следующий.
+				</p>
+			</div>
 			<p x-show="transport === 'vk-turn-srtp'" class="text-xs opacity-70">
 				SRTP заворачивает WG в WebRTC media — обходит VK-классификатор шейпа, скорость ~30 Mbps. Требует клиента anton48 v1.0-build125+.
 			</p>

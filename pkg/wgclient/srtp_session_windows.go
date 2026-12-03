@@ -125,7 +125,19 @@ func runVKTurnSRTPSession(ctx context.Context, lg *log.Logger, cfg Config, rmAny
 	// The desktop path authenticates once, so it has a single identity. Its
 	// ceiling is therefore the per-credential quota; pooling identities is a
 	// mobile feature for now because each one costs a pass through the captcha.
-	identities := []TURNIdentity{{Creds: creds, Endpoints: turnEndpoints}}
+	relayOverride, err := ParseTURNServers(cfg.VKTurnSRTP.TurnServers)
+	if err != nil {
+		return fmt.Errorf("vk-turn-srtp: turn relay list: %w", err)
+	}
+	relays := ExpandTURNRelays(relayOverride, turnEndpoints)
+	if len(relays) == 0 {
+		return fmt.Errorf("vk-turn-srtp: no usable TURN relays (VK returned none over UDP and the link names no override)")
+	}
+	if len(relayOverride) > 0 {
+		lg.Printf("vk-turn-srtp: relay list from the link: %s (expanded: %s)",
+			FormatTURNRelays(relayOverride), FormatTURNRelays(relays))
+	}
+	identities := []TURNIdentity{{Creds: creds, Endpoints: turnEndpoints, Relays: relays}}
 	pool, srtpConns, err := NewSRTPPool(ctx, identities, cfg.VKTurnSRTP.PeerAddress, numConns, lg)
 	if err != nil {
 		return fmt.Errorf("vk-turn-srtp: %w", err)

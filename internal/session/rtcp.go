@@ -5,10 +5,65 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
+
+// periodicReportLogEvery bounds how often the PERIODIC RTCP reports (SR, RR,
+// REMB, TWCC) reach the log. Those carry a counter, not an event, and arrive
+// several times per second per track — enough to crowd everything else out of
+// journald. On the test host they were 480 of every 528 lines and held journal
+// retention down to ~23 h, so the boot logs needed to diagnose a real outage
+// on 2026-10-16 had already rotated away. Event-shaped feedback (PLI, FIR,
+// NACK) is never throttled; it is rare and it is what one actually debugs with.
+const periodicReportLogEvery = 30 * time.Second
+
+// reportThrottle holds one timestamp and suppression counter per packet kind.
+// Each RTCP read loop owns its own instance and touches it from that loop's
+// goroutine only, so it needs no locking — do not share one across goroutines.
+// A nil *reportThrottle throttles nothing, which keeps every other caller (and
+// ad-hoc debugging) at full verbosity.
+type reportThrottle struct {
+	now        func() time.Time
+	last       map[string]time.Time
+	suppressed map[string]int
+}
+
+func newReportThrottle() *reportThrottle {
+	return &reportThrottle{
+		now:        time.Now,
+		last:       make(map[string]time.Time),
+		suppressed: make(map[string]int),
+	}
+}
+
+// allow reports whether kind may be logged now and, when it may, how many of
+// that kind were dropped since the last line.
+func (t *reportThrottle) allow(kind string) (bool, int) {
+	if t == nil {
+		return true, 0
+	}
+	now := t.now()
+	if prev, ok := t.last[kind]; ok && now.Sub(prev) < periodicReportLogEvery {
+		t.suppressed[kind]++
+		return false, 0
+	}
+	n := t.suppressed[kind]
+	t.suppressed[kind] = 0
+	t.last[kind] = now
+	return true, n
+}
+
+// suppressedNote renders allow's count so a throttled line still says how much
+// it stands for.
+func suppressedNote(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (+%d suppressed)", n)
+}
 
 // startRTCPLoop reads RTCP from every RTPSender on the supplied PC. SFU
 // feedback like PLI / FIR / REMB lands here for our publisher track. Returns
@@ -35,6 +90,7 @@ func StartRTCPLoop(ctx context.Context, lg *log.Logger, tag string, pc *webrtc.P
 }
 
 func runRTCPSenderLoop(ctx context.Context, lg *log.Logger, label string, s *webrtc.RTPSender, isVideo bool, onPLI func(), onTWCC func(delivered, lost int)) {
+	throttle := newReportThrottle()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -44,7 +100,7 @@ func runRTCPSenderLoop(ctx context.Context, lg *log.Logger, label string, s *web
 			lg.Printf("%s read end: %v", label, err)
 			return
 		}
-		logRTCPPackets(lg, label, pkts)
+		logRTCPPackets(lg, label, pkts, throttle)
 		for _, pkt := range pkts {
 			switch p := pkt.(type) {
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
@@ -70,6 +126,7 @@ func runRTCPSenderLoop(ctx context.Context, lg *log.Logger, label string, s *web
 // SFU here.
 func startRTPRecvRTCPLoop(ctx context.Context, lg *log.Logger, label string, r *webrtc.RTPReceiver) {
 	go func() {
+		throttle := newReportThrottle()
 		for {
 			if ctx.Err() != nil {
 				return
@@ -79,14 +136,15 @@ func startRTPRecvRTCPLoop(ctx context.Context, lg *log.Logger, label string, r *
 				lg.Printf("%s read end: %v", label, err)
 				return
 			}
-			logRTCPPackets(lg, label, pkts)
+			logRTCPPackets(lg, label, pkts, throttle)
 		}
 	}()
 }
 
 // logRTCPPackets emits one log line per packet, focusing on the types we
-// actually care about for diagnosing SFU behaviour.
-func logRTCPPackets(lg *log.Logger, label string, pkts []rtcp.Packet) {
+// actually care about for diagnosing SFU behaviour. Periodic reports are rate
+// limited through throttle (nil = log everything); see [periodicReportLogEvery].
+func logRTCPPackets(lg *log.Logger, label string, pkts []rtcp.Packet, throttle *reportThrottle) {
 	for _, pkt := range pkts {
 		switch p := pkt.(type) {
 		case *rtcp.PictureLossIndication:
@@ -98,15 +156,24 @@ func logRTCPPackets(lg *log.Logger, label string, pkts []rtcp.Packet) {
 			}
 			lg.Printf("%s FIR %s", label, strings.Join(fmts, ", "))
 		case *rtcp.ReceiverEstimatedMaximumBitrate:
-			lg.Printf("%s REMB %.2f Mbps over %d ssrcs", label, p.Bitrate/1e6, len(p.SSRCs))
+			if ok, n := throttle.allow("REMB"); ok {
+				lg.Printf("%s REMB %.2f Mbps over %d ssrcs%s", label, p.Bitrate/1e6, len(p.SSRCs), suppressedNote(n))
+			}
 		case *rtcp.TransportLayerNack:
 			lg.Printf("%s NACK media=%d sender=%d nacks=%d", label, p.MediaSSRC, p.SenderSSRC, len(p.Nacks))
 		case *rtcp.SenderReport:
-			lg.Printf("%s SR ssrc=%d packets=%d octets=%d", label, p.SSRC, p.PacketCount, p.OctetCount)
+			if ok, n := throttle.allow("SR"); ok {
+				lg.Printf("%s SR ssrc=%d packets=%d octets=%d%s", label, p.SSRC, p.PacketCount, p.OctetCount, suppressedNote(n))
+			}
 		case *rtcp.ReceiverReport:
-			for _, rep := range p.Reports {
-				lg.Printf("%s RR ssrc=%d lost_total=%d frac_lost=%d jitter=%d",
-					label, rep.SSRC, rep.TotalLost, rep.FractionLost, rep.Jitter)
+			// One line per report block, but one throttle decision per packet:
+			// otherwise a multi-block RR would let the second block through on
+			// the strength of the first having just reset the timer.
+			if ok, n := throttle.allow("RR"); ok {
+				for _, rep := range p.Reports {
+					lg.Printf("%s RR ssrc=%d lost_total=%d frac_lost=%d jitter=%d%s",
+						label, rep.SSRC, rep.TotalLost, rep.FractionLost, rep.Jitter, suppressedNote(n))
+				}
 			}
 		case *rtcp.TransportLayerCC:
 			// TWCC feedback from the SFU — the missing closed-loop signal a
@@ -116,8 +183,10 @@ func logRTCPPackets(lg *log.Logger, label string, pkts []rtcp.Packet) {
 			// real loss before any rate-control work (see throughput memo).
 			delivered := len(p.RecvDeltas)
 			lost := int(p.PacketStatusCount) - delivered
-			lg.Printf("%s TWCC base_seq=%d status_count=%d delivered=%d lost=%d fb_pkt=%d",
-				label, p.BaseSequenceNumber, p.PacketStatusCount, delivered, lost, p.FbPktCount)
+			if ok, n := throttle.allow("TWCC"); ok {
+				lg.Printf("%s TWCC base_seq=%d status_count=%d delivered=%d lost=%d fb_pkt=%d%s",
+					label, p.BaseSequenceNumber, p.PacketStatusCount, delivered, lost, p.FbPktCount, suppressedNote(n))
+			}
 		case *rtcp.SourceDescription:
 			// noisy and uninteresting; ignore
 		default:

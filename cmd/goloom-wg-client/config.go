@@ -55,13 +55,3 @@ func loadYAMLConfig(path string) (wgclient.Config, error) {
 	}
 	return cfg, nil
 }
-
-// isAdmin returns true when the process can perform privileged
-// operations (route table edits). The check is heuristic — we try to
-// open a path that requires Administrator on Windows. Linux/macOS get
-// a permissive true since the route manager is currently a no-op
-// there anyway.
-func isAdmin() bool {
-	_, err := os.Open("\\\\.\\PHYSICALDRIVE0")
-	return err == nil
-}

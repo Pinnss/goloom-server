@@ -41,6 +41,11 @@ func main() {
 		}
 	})
 
+	// Before any relay starts: a configured inbound whose WG interface the
+	// host has lost (a reboot does exactly that) accepts clients and carries
+	// nothing, with no symptom anywhere the client can see.
+	ensureWGInterfaces(ctx, cfg.Inbounds, lg)
+
 	for _, spec := range cfg.Inbounds {
 		if err := mgr.Add(ctx, spec); err != nil {
 			lg.Printf("add inbound %s: %v", spec.Tag, err)

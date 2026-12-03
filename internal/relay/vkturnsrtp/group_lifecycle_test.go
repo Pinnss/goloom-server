@@ -32,7 +32,7 @@ func TestGroupPumpSurvivesItsCreatorLeaving(t *testing.T) {
 
 	creator, second := newFakeSRTPConn(), newFakeSRTPConn()
 
-	g, needPump, err := reg.join(id, creator, dial, lg)
+	g, needPump, err := reg.join(id, true, creator, dial, lg)
 	if err != nil || !needPump {
 		t.Fatalf("first join: needPump=%v err=%v", needPump, err)
 	}
@@ -40,7 +40,7 @@ func TestGroupPumpSurvivesItsCreatorLeaving(t *testing.T) {
 	defer cancel()
 	go g.runDownlink(ctx, func(string, error) {})
 
-	if _, needPump, err = reg.join(id, second, dial, lg); err != nil || needPump {
+	if _, needPump, err = reg.join(id, true, second, dial, lg); err != nil || needPump {
 		t.Fatalf("second join: needPump=%v err=%v (the running pump must be reused)", needPump, err)
 	}
 
@@ -64,7 +64,7 @@ func TestGroupPumpIsRestartable(t *testing.T) {
 	reg, dial, _ := newTestRegistry(t)
 	id := [groupIDLen]byte{2}
 
-	g, needPump, err := reg.join(id, newFakeSRTPConn(), dial, nil)
+	g, needPump, err := reg.join(id, true, newFakeSRTPConn(), dial, nil)
 	if err != nil || !needPump {
 		t.Fatalf("join: %v %v", needPump, err)
 	}
@@ -85,7 +85,7 @@ func TestGroupPumpIsRestartable(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if _, needPump, err = reg.join(id, newFakeSRTPConn(), dial, nil); err != nil || !needPump {
+	if _, needPump, err = reg.join(id, true, newFakeSRTPConn(), dial, nil); err != nil || !needPump {
 		t.Fatalf("rejoin after the pump exited: needPump=%v err=%v — want a restart", needPump, err)
 	}
 }
@@ -99,11 +99,11 @@ func TestDownlinkDropsUnwritableMember(t *testing.T) {
 	good, bad := newFakeSRTPConn(), newFakeSRTPConn()
 	_ = bad.Close() // writes now fail
 
-	g, _, err := reg.join(id, bad, dial, nil)
+	g, _, err := reg.join(id, true, bad, dial, nil)
 	if err != nil {
 		t.Fatalf("join bad: %v", err)
 	}
-	if _, _, err = reg.join(id, good, dial, nil); err != nil {
+	if _, _, err = reg.join(id, true, good, dial, nil); err != nil {
 		t.Fatalf("join good: %v", err)
 	}
 

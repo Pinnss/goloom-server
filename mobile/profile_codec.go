@@ -77,6 +77,13 @@ type profileLinkShape struct {
 	VKTurnWrapKeyHex     string `json:"vk_turn_wrap_key_hex"`
 	VKTurnNumConnections int    `json:"vk_turn_num_connections"`
 	VKTurnMTU            int    `json:"vk_turn_mtu"`
+
+	// VKTurnServerOverride is the relay list — see
+	// [wgclient.VKTurnSRTPParams.TurnServers]. It has to travel BOTH ways
+	// through this shape: the editor decodes a link, hands the fields to
+	// Kotlin and encodes them back, so a field the encoder forgets is a
+	// setting the user silently loses by opening their own profile.
+	VKTurnServerOverride string `json:"vk_turn_server_override"`
 }
 
 // DecodeProfileLink parses any supported link scheme (goloom:// or
@@ -130,6 +137,7 @@ func (c *Client) DecodeProfileLink(rawLink string) (string, error) {
 		shape.VKTurnWrapKeyHex = cfg.VKTurnSRTP.WrapKeyHex
 		shape.VKTurnNumConnections = cfg.VKTurnSRTP.NumConnections
 		shape.VKTurnMTU = cfg.VKTurnSRTP.MTU
+		shape.VKTurnServerOverride = cfg.VKTurnSRTP.TurnServers
 
 	default:
 		return "", mobileErr(ErrInvalidConnString, errors.New("unknown link scheme (expected goloom:// or vkturnproxy://)"))
@@ -170,6 +178,8 @@ func (c *Client) EncodeProfileLink(jsonStr string) (string, error) {
 			DNSServers:       dns,
 			NumConnections:   shape.VKTurnNumConnections,
 			MTU:              shape.VKTurnMTU,
+
+			TurnServerOverride: shape.VKTurnServerOverride,
 		}
 		// vkturn.BuildAnton48Link requires non-empty WG identity +
 		// PSK + VKLink — surface a typed error so the editor can

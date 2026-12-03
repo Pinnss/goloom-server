@@ -1,6 +1,7 @@
 package wgprovision
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -16,7 +17,7 @@ import (
 //   1. allocates a /24 + UDP port + wgN name
 //   2. generates server+client keypairs
 //   3. writes /etc/wireguard/wgN.conf
-//   4. systemctl start wg-quick@wgN
+//   4. systemctl enable --now wg-quick@wgN
 //
 // DeleteInbound undoes all of that.
 //
@@ -45,7 +46,7 @@ func NewProvisioner(subnetBase string, portBase int, externalIface string) (*Pro
 		ports:         NewPortAllocator(portBase),
 		usedIfaces:    make(map[int]bool),
 		externalIface: externalIface,
-		configDir:     "/etc/wireguard",
+		configDir:     DefaultConfigDir,
 	}
 
 	// Reserve any wgN interfaces that already exist on the system, so we
@@ -161,6 +162,10 @@ func (p *Provisioner) Allocate() (*Allocation, error) {
 
 // CreateInterface writes /etc/wireguard/<iface>.conf and brings the
 // interface up. The MASQUERADE rule covers only the inbound's /24.
+//
+// `enable --now`, not `start`: a plain start does not survive a reboot, and
+// an inbound whose interface vanished still looks healthy from the relay side
+// all the way up to the loopback hop (see [EnsureInterfaceUp]).
 func (p *Provisioner) CreateInterface(a *Allocation) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -191,20 +196,24 @@ AllowedIPs = %s/32
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 
-	out, err := exec.Command("systemctl", "start", "wg-quick@"+a.Iface).CombinedOutput()
+	out, err := wgSystemctl(context.Background(), "enable", "--now", "wg-quick@"+a.Iface)
 	if err != nil {
-		return fmt.Errorf("systemctl start wg-quick@%s: %w (%s)", a.Iface, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("systemctl enable --now wg-quick@%s: %w (%s)", a.Iface, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 // DestroyInterface stops the interface and removes its config file.
 // Releases pool resources so the next inbound can reuse them.
+//
+// `disable --now` mirrors CreateInterface's `enable --now`; a bare stop would
+// leave the unit enabled, so the next boot would try to bring up an interface
+// whose conf we just deleted.
 func (p *Provisioner) DestroyInterface(iface, subnet string, port int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	out, err := exec.Command("systemctl", "stop", "wg-quick@"+iface).CombinedOutput()
+	out, err := wgSystemctl(context.Background(), "disable", "--now", "wg-quick@"+iface)
 	if err != nil {
 		// best-effort — interface may already be down
 		_ = out
@@ -275,6 +284,11 @@ func ifaceIndex(name string) (int, bool) {
 		return 0, false
 	}
 	rest := name[2:]
+	if rest == "" {
+		// A link literally named "wg" is not slot 0; treating it as one would
+		// reserve wg0 against an interface we do not manage.
+		return 0, false
+	}
 	idx := 0
 	for _, c := range rest {
 		if c < '0' || c > '9' {

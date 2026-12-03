@@ -98,7 +98,7 @@ func TestGroupPumpSurvivesIdleReadTimeout(t *testing.T) {
 	reg := newGroupRegistry()
 	var id [groupIDLen]byte
 	id[0] = 0xab
-	g, needPump, err := reg.join(id, member, func() (net.Conn, error) { return wg, nil }, nil)
+	g, needPump, err := reg.join(id, true, member, func() (net.Conn, error) { return wg, nil }, nil)
 	if err != nil || !needPump {
 		t.Fatalf("join: err=%v needPump=%v", err, needPump)
 	}
@@ -144,7 +144,7 @@ func TestGroupRetiresOnDeadSharedSocket(t *testing.T) {
 	reg := newGroupRegistry()
 	var id [groupIDLen]byte
 	id[0] = 0xcd
-	g, _, err := reg.join(id, member, func() (net.Conn, error) { return wg, nil }, nil)
+	g, _, err := reg.join(id, true, member, func() (net.Conn, error) { return wg, nil }, nil)
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}

@@ -38,6 +38,15 @@ type LinkSettings struct {
 	DNSServers     string `json:"dnsServers,omitempty"`
 	NumConnections int    `json:"numConnections,omitempty"`
 	MTU            int    `json:"mtu,omitempty"` // see defaultMTU
+
+	// TurnServerOverride is the relay list the client should dial, in the
+	// spelling anton48's own setting of that name uses:
+	// "host:port[:quota[:pace]]" entries, with "$vkurls" standing for the
+	// relays VK named. Empty — the usual case — leaves the client on VK's
+	// own relays. An operator running their own TURN relay puts it first
+	// here and keeps VK as the fallback:
+	// "my.relay.example:3478:0:0,$vkurls".
+	TurnServerOverride string `json:"turnServerOverride,omitempty"`
 }
 
 // LinkParams gathers the inputs BuildAnton48Link needs. The caller
@@ -74,6 +83,12 @@ type LinkParams struct {
 	// don't reassemble. The upstream Moroka8 quick_link.py hard-coded
 	// 1280 for the same reason.
 	MTU int
+
+	// TurnServerOverride is the relay list for the client — see
+	// [LinkSettings.TurnServerOverride]. Emitted only when non-empty, so
+	// links for operators who do not run their own relay are byte-identical
+	// to the ones built before this field existed.
+	TurnServerOverride string
 
 	// UseSrtp toggles the SRTP-framed transport on the iOS client side
 	// (anton48 build125+). Server-side requires a vk-turn-srtp inbound
@@ -144,6 +159,8 @@ func BuildAnton48Link(p LinkParams) (string, error) {
 		DNSServers:     p.DNSServers,
 		NumConnections: p.NumConnections,
 		MTU:            mtu,
+
+		TurnServerOverride: strings.TrimSpace(p.TurnServerOverride),
 	}
 
 	envelope := struct {
