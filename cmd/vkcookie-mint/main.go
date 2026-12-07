@@ -32,11 +32,47 @@ import (
 func main() {
 	link := flag.String("link", "", "VK call join link (https://vk.com/call/join/<id>)")
 	cookie := flag.String("cookie", "", "Cookie header of the logged-in session: \"remixsid=…; p=…\"")
+	workspace := flag.Bool("workspace", false, "create a VK WorkSpace call as a guest and print its link (no login)")
+	wslink := flag.String("workspace-link", "", "guest-join a VK WorkSpace call (https://calls.myteam.mail.ru/join/<code>) and print its TURN credentials")
 	timeout := flag.Duration("timeout", 60*time.Second, "overall deadline")
 	flag.Parse()
 
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	lg := log.New(os.Stderr, "[vkcookie-mint] ", log.LstdFlags|log.Lmicroseconds)
+
+	if *workspace {
+		res, err := vkcalls.CreateWorkspaceCall(ctx, lg, "vkcookie-mint")
+		if err != nil {
+			lg.Fatalf("workspace create failed: %v", err)
+		}
+		fmt.Println(res)
+		return
+	}
+
+	if *wslink != "" {
+		code, ok := vkcalls.IsWorkspaceLink(*wslink)
+		if !ok {
+			lg.Fatalf("not a WorkSpace call link: %q", *wslink)
+		}
+		res, err := vkcalls.WorkspaceAuth(ctx, lg, vkcalls.WorkspaceAuthSpec{
+			Code: code, Name: "vkcookie-mint", Device: uuid.NewString(),
+		})
+		if err != nil {
+			lg.Fatalf("workspace mint failed: %v", err)
+		}
+		fmt.Printf("turn_user:    %s\n", res.TurnUser)
+		fmt.Printf("turn_pass:    %s\n", res.TurnPass)
+		for i, u := range res.TurnURLs {
+			fmt.Printf("turn_url[%d]:  %s\n", i, u)
+		}
+		return
+	}
+
 	if *link == "" || *cookie == "" {
 		fmt.Fprintln(os.Stderr, "usage: vkcookie-mint -link <vk-call-link> -cookie \"remixsid=…; p=…\"")
+		fmt.Fprintln(os.Stderr, "   or: vkcookie-mint -workspace")
 		os.Exit(2)
 	}
 	shortID := shortIDFromLink(*link)
@@ -45,10 +81,6 @@ func main() {
 		os.Exit(2)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
-
-	lg := log.New(os.Stderr, "[vkcookie-mint] ", log.LstdFlags|log.Lmicroseconds)
 	res, err := vkcalls.DoAuthWithCookies(ctx, lg, vkcalls.CookieAuthSpec{
 		ShortID:      shortID,
 		CookieHeader: *cookie,

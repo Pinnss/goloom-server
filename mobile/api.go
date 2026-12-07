@@ -43,6 +43,7 @@ import (
 	"github.com/Pinnss/goloom-server/internal/identity"
 	mediastubs "github.com/Pinnss/goloom-server/internal/media"
 	"github.com/Pinnss/goloom-server/internal/session"
+	"github.com/Pinnss/goloom-server/internal/sfu/vkcalls"
 	"github.com/Pinnss/goloom-server/internal/tunnel"
 	"github.com/Pinnss/goloom-server/internal/wgrelay"
 	"github.com/Pinnss/goloom-server/pkg/vkauth"
@@ -186,6 +187,37 @@ func (c *Client) NotePathChange() {
 	if pool := c.srtpPool.Load(); pool != nil {
 		pool.NotePathChange()
 	}
+}
+
+// CreateVKCall mints a new VK call from the user's own account via
+// calls.start, using an OAuth access_token the app harvested in its
+// create-call WebView (scope=calls). Returns the join link exactly as VK
+// produced it. The token is used once and forgotten — never stored.
+//
+// A call started through the API survives with nobody in it, unlike a
+// call created by hand in a browser, which VK ends when its creator
+// leaves (anton48 GitHub issue #69).
+func (c *Client) CreateVKCall(accessToken string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return vkcalls.CreateCall(ctx, c.logger, accessToken)
+}
+
+// CreateWorkspaceCall creates a new VK WorkSpace call as a guest — no VK
+// account, no login — and returns its join link
+// (https://calls.myteam.mail.ru/join/<code>). The returned call is the
+// anonymous alternative: the client joins it as a guest regardless of the
+// cookie-auth toggle, so the tunnel works with the toggle off.
+func (c *Client) CreateWorkspaceCall() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	name := "Guest"
+	c.mu.Lock()
+	if c.displayName != "" {
+		name = c.displayName
+	}
+	c.mu.Unlock()
+	return vkcalls.CreateWorkspaceCall(ctx, c.logger, name)
 }
 
 // SetVKCookieAuth hands the logged-in VK session to the next

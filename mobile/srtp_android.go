@@ -366,10 +366,14 @@ func adoptTUNWithSRTPBind(c *Client, tunFd int, srtpConns []net.Conn, wg wgclien
 	return nil
 }
 
-// mintPrimaryIdentity fetches the first TURN credential: the logged-in
-// (cookie) mint when a VK session was handed to us via
-// [Client.SetVKCookieAuth], the anonymous ladder otherwise. The cookie
-// path needs no captcha solver — the user already logged in.
+// mintPrimaryIdentity fetches the first TURN credential. The LINK kind
+// decides the front, and the fronts never mix:
+//
+//   - a VK WorkSpace link (calls.myteam.mail.ru) is joined as a guest —
+//     no login, no captcha solver; this is the anonymous path that
+//     survives VK's anonymous-join closure;
+//   - otherwise the logged-in (cookie) mint when a VK session was handed
+//     to us via [Client.SetVKCookieAuth], else the anonymous ladder.
 func (c *Client) mintPrimaryIdentity(
 	ctx context.Context,
 	cfg wgclient.Config,
@@ -377,8 +381,15 @@ func (c *Client) mintPrimaryIdentity(
 	solver sfu.VKCaptchaSolver,
 	cookieHeader string,
 ) (*vkcalls.AuthResult, error) {
-	shortID := parseShortIDFromVKLink(cfg.Meeting)
 	deviceID := uuid.NewString()
+	if code, ok := vkcalls.IsWorkspaceLink(cfg.Meeting); ok {
+		return vkcalls.WorkspaceAuth(ctx, c.logger, vkcalls.WorkspaceAuthSpec{
+			Code:   code,
+			Name:   displayName,
+			Device: deviceID,
+		})
+	}
+	shortID := parseShortIDFromVKLink(cfg.Meeting)
 	if cookieHeader != "" {
 		return vkcalls.DoAuthWithCookies(ctx, c.logger, vkcalls.CookieAuthSpec{
 			ShortID:      shortID,
@@ -403,10 +414,12 @@ func (c *Client) mintPrimaryIdentity(
 // first failure instead of marching through the rest, and never turns a failure
 // into a connect error — a smaller pool is a slower tunnel, not a broken one.
 //
-// With a logged-in VK session (cookieHeader != "") it returns nothing: every
-// extra mint would be the SAME logged-in user, whose quota the primary
-// identity already holds, so a second identity adds no allocations — and
-// there is no captcha to widen through either.
+// With a logged-in VK session (cookieHeader != "") on a VK link it returns
+// nothing: every extra mint would be the SAME logged-in user, whose quota
+// the primary identity already holds, so a second identity adds no
+// allocations — and there is no captcha to widen through either. A
+// WorkSpace link is exempt: each guest mint is a FRESH identity, so the
+// pool fills its slots as it always did.
 func (c *Client) mintExtraIdentities(
 	ctx context.Context,
 	cfg wgclient.Config,
@@ -418,7 +431,8 @@ func (c *Client) mintExtraIdentities(
 	relayOverride []wgclient.TURNRelay,
 	cookieHeader string,
 ) []wgclient.TURNIdentity {
-	if cookieHeader != "" {
+	_, workspaceLink := vkcalls.IsWorkspaceLink(cfg.Meeting)
+	if cookieHeader != "" && !workspaceLink {
 		c.logger.Printf("vk-turn-srtp: VK cookie auth — one identity is all the logged-in user's quota allows; skipping extra identities")
 		return nil
 	}
@@ -543,26 +557,26 @@ func parseShortIDFromVKLink(meetingURL string) string {
 	return ""
 }
 
-// mobileFilterTurnEndpoints drops turns:// (we don't wire up the
-// TLS-over-TCP path yet) and unparseable URLs, returning only the
-// usable UDP host:port pairs.
+// mobileFilterTurnEndpoints normalises the mint's turn_server.urls into the
+// host:port pairs the pool dials. turns:// entries are KEPT: VK's TURNS
+// port speaks plain TURN over TCP, and the pool dials it exactly as
+// anton48 does (TCP control, no TLS). Bare host:port entries (some mints
+// strip the scheme themselves) pass through unchanged.
 func mobileFilterTurnEndpoints(raws []string) []string {
 	out := make([]string, 0, len(raws))
 	for _, raw := range raws {
-		if strings.HasPrefix(raw, "turns:") {
-			continue
-		}
-		for _, prefix := range []string{"turn:", "stun:"} {
-			if strings.HasPrefix(raw, prefix) {
-				rest := raw[len(prefix):]
-				if i := strings.IndexAny(rest, "?#"); i >= 0 {
-					rest = rest[:i]
-				}
-				if rest != "" {
-					out = append(out, rest)
-				}
+		rest := raw
+		for _, prefix := range []string{"turn:", "turns:", "stun:"} {
+			if strings.HasPrefix(rest, prefix) {
+				rest = rest[len(prefix):]
 				break
 			}
+		}
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		if rest != "" {
+			out = append(out, rest)
 		}
 	}
 	return out
